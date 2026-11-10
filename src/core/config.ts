@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { parseEnvFile } from '../utils/env.js';
+import { parseHostKey, knownHostsLine } from './hostkey.js';
 
 // ─── Schema de deploy.yml ───────────────────────────────────────────────────
 
@@ -80,6 +81,25 @@ const serverSchema = z.object({
   user: z.string().default('deploy'),
   port: z.coerce.number().default(22),
   key: z.string().optional(),
+  // The server's public host key, "ssh-ed25519 AAAA..." (see core/hostkey.ts).
+  // Optional for compatibility, but once declared it is enforced: an empty or
+  // malformed value fails here, before connecting, instead of silently turning
+  // verification off — `host_key: ${SERVER_HOST_KEY}` with the secret unset
+  // must stop the deploy, not run it unverified.
+  host_key: z.string().optional(),
+}).superRefine((server, ctx) => {
+  if (server.host_key === undefined) return;
+  try {
+    // Also checks that host and port can be written to the known_hosts file
+    // rsync uses, so that cannot fail halfway through a deploy.
+    knownHostsLine(server.host, server.port, parseHostKey(server.host_key));
+  } catch (err) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['host_key'],
+      message: (err as Error).message,
+    });
+  }
 });
 
 const proxySchema = z.object({

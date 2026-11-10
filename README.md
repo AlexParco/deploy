@@ -78,6 +78,7 @@ server:
   host: ${SERVER_HOST}     # Resolved from .deploy/secrets or the environment
   user: deploy
   port: ${SERVER_PORT}
+  host_key: ${SERVER_HOST_KEY}  # "ssh-ed25519 AAAA..." — see Security
 
 services:
   web:
@@ -271,7 +272,60 @@ For the SHA to mean anything, deploy from a clean tree.
 
 ## Security
 
-What it does:
+### Verifying the server (`server.host_key`)
+
+Your SSH key proves to the server who you are; it says nothing about who the
+server is. Without a pinned host key, any machine that answers at
+`server.host` (a hijacked DNS record or IP, someone on the network path)
+accepts your key and receives every command and every secret of the deploy.
+
+Pin the server's public host key in `deploy.yml`:
+
+```yaml
+server:
+  host: ${SERVER_HOST}
+  port: ${SERVER_PORT}
+  host_key: ${SERVER_HOST_KEY}   # or the literal "ssh-ed25519 AAAA..."
+```
+
+The value is one line, `<type> <base64>` (a trailing comment is allowed),
+exactly as in the server's `/etc/ssh/ssh_host_ed25519_key.pub`. Supported
+types: `ssh-ed25519` (preferred), `ecdsa-sha2-nistp256/384/521`, `ssh-rsa`.
+Do **not** take it from `ssh-keyscan` alone — that asks the same network you are
+trying not to trust. Read it on the server itself (console, or a session you
+already trust):
+
+```bash
+cat /etc/ssh/ssh_host_ed25519_key.pub         # on the VPS
+ssh-keyscan -p <port> -t ed25519 <host>       # from your machine: must show the same key
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub   # fingerprint, to compare by eye
+```
+
+With `host_key` set:
+
+- The SSH connection only negotiates the pinned key type and compares the key
+  the server presents with the pinned one, byte for byte (constant-time). On a
+  mismatch the handshake is aborted **before authentication**, so no command
+  and no secret is sent, and the error shows both fingerprints.
+- rsync runs with a temporary `known_hosts` (0600, deleted afterwards) holding
+  only that key, and `-o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null`.
+  These `-o` flags win over `~/.ssh/config`, so a `StrictHostKeyChecking no`
+  there cannot weaken them.
+- Once the field is declared it is enforced: an empty value (for example
+  `${SERVER_HOST_KEY}` with the secret unset) or a malformed key makes
+  `deploy.yml` invalid. It never falls back to "unverified".
+
+Without `host_key` the CLI keeps working as before (rsync with
+`StrictHostKeyChecking=accept-new`, the SSH connection accepting any key) and
+prints a **SERVER IDENTITY NOT VERIFIED** warning on every command that
+connects. There is no separate `--require-host-key` flag: declaring the field
+is the opt-in, and from then on a missing value is an error.
+
+If the server is reinstalled or its keys are rotated, the deploy fails with a
+mismatch until you update `host_key` — after checking the new key on the server,
+never by copying what the error says was presented.
+
+### What it does
 
 - Secrets **never go through the command line**. They are written to a temporary
   file on the server with 0600 permissions from creation (`umask 077`), passed
@@ -286,7 +340,7 @@ What it does:
 - The deploy lock is acquired atomically (`set -C`), per project.
 - Project and service names are validated (`a-z`, `0-9`, `-`).
 
-What it does **not** do, and you should know:
+### What it does **not** do, and you should know
 
 - Docker stores environment variables in the container's configuration
   (`/var/lib/docker/containers/<id>/config.v2.json`), readable by root on the

@@ -8,6 +8,11 @@ server:
   user: deploy            # SSH user
   port: 22
   # key: ~/.ssh/id_ed25519  # Optional, auto-detected
+  # The server's public host key, read ON the server:
+  #   cat /etc/ssh/ssh_host_ed25519_key.pub
+  # Without it any machine answering at host receives your secrets (see the
+  # README, Security). Once declared, an empty value is an error.
+  # host_key: ${SERVER_HOST_KEY}
 
 services:
   web:
