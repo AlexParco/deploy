@@ -370,3 +370,34 @@ test('a non-positive startup_timeout is rejected', () => {
   );
   assert.throws(() => loadConfig(dir), /startup_timeout/);
 });
+
+test('stop_timeout tiene default de 20 segundos', () => {
+  const dir = project(BASE(), 'SERVER_HOST=h\n');
+  assert.equal(loadConfig(dir).services.web!.stop_timeout, 20);
+});
+
+test('stop_timeout acepta un valor interpolado', () => {
+  const dir = project(
+    BASE().replace('    domain: example.com', '    domain: example.com\n    stop_timeout: ${STOP}'),
+    'SERVER_HOST=h\nSTOP=45\n',
+  );
+  assert.equal(loadConfig(dir).services.web!.stop_timeout, 45);
+});
+
+test('stop_timeout acepta 0 (sin espera)', () => {
+  const dir = project(
+    BASE().replace('    domain: example.com', '    domain: example.com\n    stop_timeout: 0'),
+    'SERVER_HOST=h\n',
+  );
+  assert.equal(loadConfig(dir).services.web!.stop_timeout, 0);
+});
+
+test('un stop_timeout negativo o no entero se rechaza', () => {
+  for (const bad of ['-1', '2.5', 'abc']) {
+    const dir = project(
+      BASE().replace('    domain: example.com', `    domain: example.com\n    stop_timeout: ${bad}`),
+      'SERVER_HOST=h\n',
+    );
+    assert.throws(() => loadConfig(dir), /stop_timeout/, `debió rechazar ${bad}`);
+  }
+});

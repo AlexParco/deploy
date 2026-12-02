@@ -22,7 +22,7 @@ deploy deploy
   ├── Start the new container, UNROUTED
   ├── Health check against the new container ✓
   ├── Rewrite the Traefik route ─────────────▶ New container
-  ├── Retire the previous container
+  ├── Stop the previous container gracefully (SIGTERM), then remove it
   └── Done
 ```
 
@@ -88,6 +88,7 @@ services:
     domain: myapp.com
     healthcheck: /health
     startup_timeout: 60        # Seconds allowed to become healthy
+    stop_timeout: 20           # Seconds the old version gets to shut down (SIGTERM)
     volumes:
       - uploads:/app/uploads   # Survives every deploy
     env:
@@ -166,14 +167,27 @@ deploy unlock                  # Release the lock of an interrupted deploy
 5. Start container `<project>-<service>-<sha>`, **with no route assigned**.
 6. Probe the health check from a throwaway container on the same network.
 7. If it answers: rewrite the Traefik route to point at the new container.
-8. Retire the containers of previous versions of that service.
+8. Retire the containers of previous versions of that service: `docker stop -t
+   <stop_timeout>` first (SIGTERM, then SIGKILL once the timeout runs out), and
+   `docker rm -f` afterwards. Traffic has already moved, so the wait cuts nobody
+   off, and the app gets to run its shutdown (flush pending state, close files).
+   If `docker stop` itself fails, the removal goes ahead anyway.
 9. Clean up old images, keeping the last 3 **per service** and never deleting the
    one in use.
 10. Release the lock.
 
 If step 6 fails, step 7 is never reached: the route still points at the previous
-container, which never stopped serving, and the broken candidate is removed. The
-error includes the container's last log lines.
+container, which never stopped serving, and the broken candidate is stopped the
+same way and removed. The error includes the container's last log lines.
+
+### stop_timeout
+
+Seconds per service (default `20`, integer, `0` means no wait) between the
+SIGTERM and the SIGKILL when an old version is retired. Set it above the longest
+shutdown your app performs: if the app takes longer, Docker kills it as before.
+It applies to the image's `STOPSIGNAL` if it declares one, and the signal goes to
+PID 1 of the container, so an entrypoint script must `exec` the app (or forward
+signals) for it to arrive. Accessories are not affected.
 
 ## Architecture
 

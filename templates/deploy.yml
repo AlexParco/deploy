@@ -29,6 +29,11 @@ services:
     # Raise it if your app runs migrations or warms caches on boot.
     # startup_timeout: 60
 
+    # Seconds the previous version gets to shut down gracefully (SIGTERM)
+    # after traffic has moved, before it is killed. Raise it if your app
+    # flushes state on shutdown for longer than that.
+    # stop_timeout: 20
+
     # The container is recreated on every deploy: anything written outside a
     # volume is LOST. Format "name:/path" (named volumes only).
     # volumes:

@@ -15,6 +15,7 @@ import {
   DYNAMIC_DIR,
   STAGING_DIR,
 } from './traefik.js';
+import { DEFAULT_STOP_TIMEOUT_SEC } from './config.js';
 import type { ServiceConfig, AccessoryConfig, ProxyConfig } from './config.js';
 
 const DEPLOY_DIR = '/opt/deploy';
@@ -210,6 +211,10 @@ export async function deployService(
     ])),
   );
 
+  // Los objetos armados a mano (tests, llamadores viejos) pueden no traerlo:
+  // el schema pone el default, pero no se depende de eso.
+  const stopTimeout = service.stop_timeout ?? DEFAULT_STOP_TIMEOUT_SEC;
+
   const health: HealthCheckOptions = {
     ...params.health,
     maxRetries: params.health?.maxRetries ?? healthRetries(service.startup_timeout),
@@ -219,7 +224,9 @@ export async function deployService(
     await waitForHealthy(ssh, containerName, service.port, service.healthcheck, health);
   } catch (err) {
     // The old one is still routed and serving: only the candidate is discarded.
-    await removeContainer(ssh, containerName);
+    // También con apagado ordenado: no recibió tráfico, pero pudo arrancar
+    // trabajos de fondo y escribir en el mismo volumen que la versión viva.
+    await stopAndRemoveContainers(ssh, [containerName], stopTimeout);
     throw err;
   }
 
@@ -227,7 +234,7 @@ export async function deployService(
   await switchTraffic(ssh, project, serviceName, service, containerName, ssl);
 
   // And only then are the previous versions of this service retired.
-  await removeOtherVersions(ssh, project, serviceName, containerName);
+  await removeOtherVersions(ssh, project, serviceName, containerName, stopTimeout);
 }
 
 /**
@@ -303,6 +310,7 @@ async function removeOtherVersions(
   project: string,
   serviceName: string,
   keep: string,
+  stopTimeoutSec: number,
 ): Promise<void> {
   const ids = await listContainerIds(ssh, project, serviceName);
   if (ids.length === 0) return;
@@ -322,7 +330,50 @@ async function removeOtherVersions(
   const stale = ids.filter(id => !keepId.startsWith(id) && id !== keepId);
   if (stale.length === 0) return;
 
-  await exec(ssh, `sudo docker rm -f ${stale.map(shQuote).join(' ')} 2>/dev/null || true`);
+  // Primero SIGTERM y espera, para que la app corra su apagado ordenado; el
+  // `rm -f` queda como red de seguridad. El tráfico ya apunta a la nueva, así
+  // que la espera no corta a nadie.
+  await stopAndRemoveContainers(ssh, stale, stopTimeoutSec);
+}
+
+/**
+ * Comando que apaga ordenadamente: `docker stop` manda SIGTERM (o la
+ * STOPSIGNAL de la imagen) y espera hasta `timeoutSec` antes del SIGKILL.
+ */
+export function buildStopCommand(names: string[], timeoutSec: number): string {
+  return shJoin([
+    'sudo docker stop',
+    `-t ${Math.max(0, Math.floor(timeoutSec))}`,
+    ...names.map(shQuote),
+  ]);
+}
+
+/** Borrado forzado; tolera que el contenedor ya no exista. */
+export function buildRemoveCommand(names: string[]): string {
+  return `sudo docker rm -f ${names.map(shQuote).join(' ')} 2>/dev/null || true`;
+}
+
+/**
+ * Apaga ordenadamente y después borra.
+ *
+ * Si el `docker stop` falla (contenedor ya borrado, daemon lento, lo que sea)
+ * se sigue igual con el `rm -f`: un retiro que no se pudo hacer ordenado no
+ * puede romper un deploy cuyo tráfico ya pasó a la versión nueva.
+ */
+async function stopAndRemoveContainers(
+  ssh: NodeSSH,
+  names: string[],
+  timeoutSec: number,
+): Promise<void> {
+  if (names.length === 0) return;
+
+  try {
+    await exec(ssh, buildStopCommand(names, timeoutSec));
+  } catch {
+    // Seguimos al rm -f: es justamente la red de seguridad.
+  }
+
+  await exec(ssh, buildRemoveCommand(names));
 }
 
 // ─── Accessories ─────────────────────────────────────────────────────────────

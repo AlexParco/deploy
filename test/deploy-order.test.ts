@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { NodeSSH } from 'node-ssh';
 
-import { deployService } from '../dist/core/docker.js';
+import { deployService, buildStopCommand } from '../dist/core/docker.js';
+import { DEFAULT_STOP_TIMEOUT_SEC } from '../dist/core/config.js';
 import type { ServiceConfig } from '../dist/core/config.js';
 
 interface Call { command: string; stdin?: string }
@@ -11,11 +12,15 @@ interface Call { command: string; stdin?: string }
  * NodeSSH double. `probeOk` decides whether the health check passes; every other
  * command succeeds, except the state inspect which reports "running".
  */
-function fakeSSH(probeOk: boolean) {
+function fakeSSH(probeOk: boolean, opts: { stopFails?: boolean } = {}) {
   const calls: Call[] = [];
   const ssh = {
     execCommand: async (command: string, options?: { stdin?: string }) => {
       calls.push({ command, stdin: options?.stdin });
+
+      if (opts.stopFails && command.includes('docker stop')) {
+        return { stdout: '', stderr: 'daemon timeout', code: 1, signal: null };
+      }
 
       if (command.includes('{{.State.Running}}')) {
         return { stdout: 'true', stderr: '', code: 0, signal: null };
@@ -37,7 +42,8 @@ function fakeSSH(probeOk: boolean) {
 
 const SERVICE = {
   build: '.', dockerfile: 'Dockerfile', port: 3000, domain: 'example.com',
-  healthcheck: '/health', startup_timeout: 60, volumes: [], env: { clear: {}, secret: [] },
+  healthcheck: '/health', startup_timeout: 60, stop_timeout: 20,
+  volumes: [], env: { clear: {}, secret: [] },
 } as ServiceConfig;
 
 function params(overrides = {}) {
@@ -240,4 +246,80 @@ test('successive live versions keep taking the next free name', async () => {
 
   const run = calls.find(c => c.command.includes('docker run -d'))!;
   assert.match(run.command, /--name 'myapp-web-abc1234-3'/);
+});
+
+// ─── Apagado ordenado de la versión vieja ────────────────────────────────────
+
+test('la versión vieja se apaga con docker stop -t ANTES del rm -f', async () => {
+  // rm -f solo manda SIGKILL: el apagado de la app (guardar estado pendiente al
+  // recibir SIGTERM) no llegaba a correr nunca.
+  const { ssh, calls } = fakeSSH(true);
+  await deployService(ssh, params());
+
+  const stop = calls.findIndex(c => c.command === "sudo docker stop -t 20 'old-id'");
+  const remove = calls.findIndex(c => c.command.includes("docker rm -f 'old-id'"));
+
+  assert.ok(stop >= 0, 'la versión vieja nunca recibió docker stop');
+  assert.ok(remove >= 0, 'el rm -f sigue como red de seguridad');
+  assert.ok(stop < remove, 'el stop va antes del rm -f');
+});
+
+test('el stop de la vieja va después del cambio de ruta', async () => {
+  // Primero el nuevo sano y con el tráfico, después la espera del apagado.
+  const { ssh, calls } = fakeSSH(true);
+  await deployService(ssh, params());
+
+  const switchOver = indexOf(calls, 'mv ');
+  const stop = indexOf(calls, "docker stop -t 20 'old-id'");
+  assert.ok(switchOver >= 0 && stop > switchOver, 'el stop debe venir después del mv');
+});
+
+test('el contenedor nuevo NO recibe docker stop', async () => {
+  const { ssh, calls } = fakeSSH(true);
+  await deployService(ssh, params());
+
+  const stops = calls.filter(c => c.command.includes('docker stop'));
+  assert.ok(stops.every(c => !c.command.includes("'new-id'") && !c.command.includes('abc1234')));
+});
+
+test('stop_timeout del servicio se usa como -t', async () => {
+  const { ssh, calls } = fakeSSH(true);
+  await deployService(ssh, params({ service: { ...SERVICE, stop_timeout: 45 } }));
+
+  assert.ok(calls.some(c => c.command === "sudo docker stop -t 45 'old-id'"));
+});
+
+test('sin stop_timeout en el servicio se usa el default de 20 s', async () => {
+  const { ssh, calls } = fakeSSH(true);
+  const { stop_timeout: _omitted, ...withoutStop } = SERVICE;
+  await deployService(ssh, params({ service: withoutStop as unknown as ServiceConfig }));
+
+  assert.equal(DEFAULT_STOP_TIMEOUT_SEC, 20);
+  assert.ok(calls.some(c => c.command === "sudo docker stop -t 20 'old-id'"));
+});
+
+test('si docker stop falla igual se hace el rm -f y el deploy no se rompe', async () => {
+  const { ssh, calls } = fakeSSH(true, { stopFails: true });
+  await deployService(ssh, params());
+
+  const stop = indexOf(calls, "docker stop -t 20 'old-id'");
+  const remove = indexOf(calls, "docker rm -f 'old-id'");
+  assert.ok(stop >= 0 && remove > stop, 'tras el stop fallido debe venir el rm -f');
+});
+
+test('el candidato que falla el health check también se apaga antes de borrarse', async () => {
+  const { ssh, calls } = fakeSSH(false);
+  await assert.rejects(deployService(ssh, params()), /Health check failed/);
+
+  const stop = indexOf(calls, "docker stop -t 20 'myapp-web-abc1234'");
+  const remove = indexOf(calls, "docker rm -f 'myapp-web-abc1234'");
+  assert.ok(stop >= 0 && remove > stop);
+});
+
+test('buildStopCommand cita los nombres y redondea el timeout', () => {
+  assert.equal(
+    buildStopCommand(['a', "b'c"], 12.7),
+    "sudo docker stop -t 12 'a' 'b'\\''c'",
+  );
+  assert.equal(buildStopCommand(['a'], -3), "sudo docker stop -t 0 'a'");
 });

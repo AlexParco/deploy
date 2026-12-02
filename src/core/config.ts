@@ -50,6 +50,9 @@ const looseBoolean = z.union([
   z.enum(['true', 'false']).transform(value => value === 'true'),
 ]);
 
+/** Espera por defecto del apagado ordenado de un servicio (ver stop_timeout). */
+export const DEFAULT_STOP_TIMEOUT_SEC = 20;
+
 const serviceSchema = z.object({
   build: z.string().default('.'),
   dockerfile: z.string().default('Dockerfile'),
@@ -61,6 +64,12 @@ const serviceSchema = z.object({
   // boot needs more, and without this the deploy would fail with no way to
   // adjust it.
   startup_timeout: numeric.pipe(z.number().int().positive()).optional().default(60),
+  // Segundos que se le dan a la versión vieja para apagarse ordenadamente
+  // (SIGTERM vía `docker stop -t`) antes de forzarla, cuando el tráfico ya pasó
+  // a la nueva. Antes el retiro era un `docker rm -f` (SIGKILL directo) y el
+  // apagado de la app nunca corría. 0 = sin espera, equivale al SIGKILL.
+  stop_timeout: numeric.pipe(z.number().int().nonnegative())
+    .optional().default(DEFAULT_STOP_TIMEOUT_SEC),
   // Persistent volumes for the service (same format as accessories:
   // "name:/path/in/container"). Without one, /data lives in the container's
   // ephemeral layer and is LOST on every redeploy, since the container is
